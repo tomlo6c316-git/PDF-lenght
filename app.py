@@ -8,6 +8,7 @@ st.set_page_config(page_title="PDF 分色自動度數工具", layout="wide")
 
 PT_TO_MM = 25.4 / 72.0  # 1 PDF point = 0.352777... mm
 M_TO_FT = 3.2808399
+ALLOWED_TYPES = {"Line", "PolyLine"}
 
 
 def rgb_to_hex(color_tuple):
@@ -33,8 +34,8 @@ def rgb_to_hex(color_tuple):
     return f"#{r_i:02X}{g_i:02X}{b_i:02X}"
 
 
-def calc_polyline_length(points, closed=False):
-    """計算一系列點位的總長度 (pt)"""
+def calc_polyline_length(points):
+    """計算直線或折線點位的總長度 (pt)"""
     if not points or len(points) < 2:
         return 0.0
     total = 0.0
@@ -42,40 +43,11 @@ def calc_polyline_length(points, closed=False):
         x1, y1 = points[i][0], points[i][1]
         x2, y2 = points[i + 1][0], points[i + 1][1]
         total += math.hypot(x2 - x1, y2 - y1)
-    if closed and len(points) >= 3:
-        x1, y1 = points[-1][0], points[-1][1]
-        x2, y2 = points[0][0], points[0][1]
-        total += math.hypot(x2 - x1, y2 - y1)
     return total
 
 
-def extract_annot_length_pt(annot, allowed_types):
-    """根據註解類型計算單個標註的長度 (pt)"""
-    annot_type = annot.type[1]  # 例如 'Line', 'PolyLine', 'Polygon', 'Ink', 'Square'
-    if annot_type not in allowed_types:
-        return None
-
-    if annot_type == "Square":
-        rect = annot.rect
-        return 2.0 * (rect.width + rect.height)
-
-    verts = annot.vertices
-    if not verts:
-        return 0.0
-
-    # Ink (手繪筆) 通常是嵌套列表: [[(x,y), ...], [(x,y), ...]]
-    if annot_type == "Ink":
-        if isinstance(verts[0], (list, tuple)) and len(verts[0]) > 0 and isinstance(verts[0][0], (list, tuple)):
-            return sum(calc_polyline_length(stroke, closed=False) for stroke in verts)
-        return calc_polyline_length(verts, closed=False)
-
-    # Line / PolyLine / Polygon
-    is_closed = annot_type == "Polygon"
-    return calc_polyline_length(verts, closed=is_closed)
-
-
-def parse_pdf_annotations(pdf_bytes, selected_pages, allowed_types):
-    """掃描指定頁面的所有註解線條"""
+def parse_pdf_lines(pdf_bytes, selected_pages):
+    """只掃描指定頁面的 Line 及 PolyLine 註解"""
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     records = []
 
@@ -86,8 +58,13 @@ def parse_pdf_annotations(pdf_bytes, selected_pages, allowed_types):
             continue
 
         for annot in annots:
-            length_pt = extract_annot_length_pt(annot, allowed_types)
-            if length_pt is None or length_pt <= 0:
+            annot_type = annot.type[1]
+            if annot_type not in ALLOWED_TYPES:
+                continue
+
+            verts = annot.vertices
+            length_pt = calc_polyline_length(verts)
+            if length_pt <= 0:
                 continue
 
             colors = annot.colors or {}
@@ -97,7 +74,7 @@ def parse_pdf_annotations(pdf_bytes, selected_pages, allowed_types):
             records.append(
                 {
                     "頁數": page_num,
-                    "類型": annot.type[1],
+                    "類型": annot_type,
                     "顏色碼": hex_color,
                     "圖面長度(pt)": length_pt,
                     "圖面長度(mm)": length_pt * PT_TO_MM,
@@ -119,8 +96,8 @@ def render_page_image(pdf_bytes, page_num, dpi=150):
 
 
 # ================= 主介面 =================
-st.title("📏 PDF Expert 自動分色計長度")
-st.caption("上載在 PDF Expert 畫好線的 PDF（切記不要按「合併副本 / Flatten」），自動按顏色加總長度。")
+st.title("📏 PDF 分色自動度數（Line / PolyLine）")
+st.caption("只計算 PDF Expert 畫出的直線（Line）及折線（PolyLine），自動按顏色加總長度。")
 
 uploaded_file = st.file_uploader("上載 PDF 檔案", type=["pdf"])
 
@@ -130,11 +107,9 @@ if uploaded_file is not None:
     total_pages = len(doc_info)
     doc_info.close()
 
-    # 側邊欄設定
+    # 頁數選擇放在側邊欄（預設全選）
     with st.sidebar:
-        st.header("⚙️ 計算設定")
-
-        # 1. 選擇頁數
+        st.header("📄 頁數篩選")
         all_pages = list(range(1, total_pages + 1))
         selected_pages = st.multiselect(
             "選擇要計算的頁數",
@@ -142,90 +117,77 @@ if uploaded_file is not None:
             default=all_pages,
         )
 
-        # 2. 選擇要計算的筆觸類型
-        st.subheader("包含的繪圖工具")
-        inc_line = st.checkbox("直線 / 箭嘴 (Line)", value=True)
-        inc_polyline = st.checkbox("折線 (PolyLine)", value=True)
-        inc_ink = st.checkbox("手繪筆 (Ink)", value=True)
-        inc_polygon = st.checkbox("多邊形周界 (Polygon)", value=False)
-        inc_square = st.checkbox("矩形周界 (Square)", value=False)
-
-        allowed_types = []
-        if inc_line:
-            allowed_types.append("Line")
-        if inc_polyline:
-            allowed_types.append("PolyLine")
-        if inc_ink:
-            allowed_types.append("Ink")
-        if inc_polygon:
-            allowed_types.append("Polygon")
-        if inc_square:
-            allowed_types.append("Square")
-
-        st.divider()
-
-        # 3. 比例尺模式
-        st.subheader("比例尺設定")
-        scale_mode = st.radio(
-            "換算方式",
-            ["直接輸入圖則比例 (如 1:100)", "指定參考線顏色自動校準"],
-        )
-
-        scale_ratio = 100.0
-        if scale_mode == "直接輸入圖則比例 (如 1:100)":
-            preset = st.selectbox(
-                "常用比例",
-                ["1:50", "1:100", "1:150", "1:200", "1:500", "自訂"],
-                index=1,
-            )
-            if preset == "自訂":
-                scale_ratio = st.number_input("輸入比例分母 (1 : X)", min_value=1.0, value=100.0, step=10.0)
-            else:
-                scale_ratio = float(preset.split(":")[1])
-
     if not selected_pages:
         st.warning("請在左側選擇最少一頁進行計算。")
         st.stop()
 
-    # 解析 PDF 註解
-    df_raw = parse_pdf_annotations(pdf_bytes, selected_pages, allowed_types)
+    # 解析 Line 與 PolyLine
+    df_raw = parse_pdf_lines(pdf_bytes, selected_pages)
 
     if df_raw.empty:
         st.warning(
-            "在所選頁面中找不到任何線條註解。\n\n"
-            "常見原因：\n"
-            "1. 在 PDF Expert 儲存時誤選了「合併副本 (Flatten)」，令線條與底圖融為一體。\n"
-            "2. 左側未勾選對應的繪圖工具類型。"
+            "在所選頁面中找不到任何 Line 或 PolyLine 註解。\n\n"
+            "請確認在 PDF Expert 儲存時沒有選擇「合併副本 (Flatten)」。"
         )
         st.stop()
 
-    # 處理「參考線顏色校準」邏輯
+    # ================= 比例尺設定區（主畫面直接操作） =================
+    st.subheader("📐 比例尺設定")
+    scale_mode = st.radio(
+        "選擇比例設定方式",
+        ["手動輸入比例", "指定參考線顏色自動校準"],
+        horizontal=True,
+    )
+
     unique_colors = sorted(df_raw["顏色碼"].unique().tolist())
     exclude_ref_color = False
     ref_color = None
+    scale_ratio = 100.0
 
-    if scale_mode == "指定參考線顏色自動校準":
-        with st.sidebar:
-            ref_color = st.selectbox("選擇參考線的顏色碼", options=unique_colors)
-            ref_real_m = st.number_input("該參考線的實際長度（米 m）", min_value=0.01, value=6.0, step=0.5)
+    if scale_mode == "手動輸入比例":
+        c1, c2 = st.columns([2, 3])
+        with c1:
+            scale_ratio = st.number_input(
+                "輸入圖則比例（1 : X）",
+                min_value=0.1,
+                value=100.0,
+                step=5.0,
+                format="%.2f",
+                help="例如 1:100 輸入 100；1:50 輸入 50；1:75 輸入 75",
+            )
+        with c2:
+            st.info(
+                f"目前設定為 **1 : {scale_ratio:g}**\n\n"
+                f"換算基準：圖面上每 **1 mm** ＝ 實際 **{(scale_ratio / 1000.0):.4f} m**"
+            )
+    else:
+        c1, c2, c3 = st.columns([2, 2, 2])
+        with c1:
+            ref_color = st.selectbox("選擇參考線顏色碼", options=unique_colors)
+        with c2:
+            ref_real_m = st.number_input("參考線實際長度（米 m）", min_value=0.01, value=6.0, step=0.5)
+        with c3:
+            st.write("")  # 對齊空間
+            st.write("")
             exclude_ref_color = st.checkbox("從總計中排除此參考線", value=True)
 
-            ref_df = df_raw[df_raw["顏色碼"] == ref_color]
-            ref_count = len(ref_df)
-            ref_mm = ref_df["圖面長度(mm)"].sum()
+        ref_df = df_raw[df_raw["顏色碼"] == ref_color]
+        ref_count = len(ref_df)
+        ref_mm = ref_df["圖面長度(mm)"].sum()
 
-            if ref_count > 1:
-                st.info(f"留意：偵測到 {ref_count} 條 {ref_color} 線，將以其總圖面長度作校準。")
+        if ref_count > 1:
+            st.warning(f"留意：偵測到 {ref_count} 條 {ref_color} 線，將以其總圖面長度（{ref_mm:.1f} mm）作校準。")
 
-            # 反推等效比例：實際(mm) / 圖面(mm)
-            scale_ratio = (ref_real_m * 1000.0) / ref_mm if ref_mm > 0 else 100.0
-            st.success(f"自動推算等效比例：約 **1 : {scale_ratio:.1f}**")
+        scale_ratio = (ref_real_m * 1000.0) / ref_mm if ref_mm > 0 else 100.0
+
+    scale_label = f"1 : {scale_ratio:.2f}".rstrip("0").rstrip(".")
 
     # 計算實際長度
     df_calc = df_raw.copy()
     if exclude_ref_color and ref_color:
         df_calc = df_calc[df_calc["顏色碼"] != ref_color]
 
+    df_calc["計算比例"] = scale_label
     df_calc["實際長度(m)"] = (df_calc["圖面長度(mm)"] * scale_ratio) / 1000.0
     df_calc["實際長度(ft)"] = df_calc["實際長度(m)"] * M_TO_FT
 
@@ -241,20 +203,22 @@ if uploaded_file is not None:
         .sort_values(by="實際總長_m", ascending=False)
         .reset_index(drop=True)
     )
-
-    # 加入「項目名稱」空白欄供用戶填寫
     summary.insert(1, "項目備註（可編輯）", "")
-
-    # 頂部總覽指標
-    col1, col2, col3 = st.columns(3)
-    col1.metric("偵測顏色種類", f"{len(summary)} 種")
-    col2.metric("總線段數目", f"{int(summary['線段數目'].sum())} 條")
-    col3.metric("全圖總長度", f"{summary['實際總長_m'].sum():.2f} m / {summary['實際總長_ft'].sum():.1f} ft")
+    summary.insert(2, "計算比例", scale_label)
 
     st.divider()
 
-    # 顯示顏色對照色塊
-    st.subheader("🎨 分色長度總匯")
+    # 頂部總覽指標（清楚顯示當前計算比例）
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("當前計算比例", scale_label)
+    col2.metric("偵測顏色種類", f"{len(summary)} 種")
+    col3.metric("總線段數目", f"{int(summary['線段數目'].sum())} 條")
+    col4.metric("全圖總長度", f"{summary['實際總長_m'].sum():.2f} m / {summary['實際總長_ft'].sum():.1f} ft")
+
+    st.divider()
+
+    # 顏色對照色塊
+    st.subheader(f"🎨 分色長度總匯（比例 {scale_label}）")
     swatch_html = " ".join(
         [
             f"<span style='display:inline-flex;align-items:center;margin-right:16px;margin-bottom:8px;'>"
@@ -266,13 +230,14 @@ if uploaded_file is not None:
     )
     st.markdown(swatch_html, unsafe_allow_html=True)
 
-    # 可編輯表格（讓用戶即時填寫每種顏色代表什麼工程項目）
+    # 可編輯表格
     edited_summary = st.data_editor(
         summary,
         use_container_width=True,
         hide_index=True,
         column_config={
             "顏色碼": st.column_config.TextColumn("顏色碼", disabled=True),
+            "計算比例": st.column_config.TextColumn("計算比例", disabled=True),
             "線段數目": st.column_config.NumberColumn("線段數目", disabled=True),
             "圖面總長_mm": st.column_config.NumberColumn("圖面總長 (mm)", format="%.1f", disabled=True),
             "實際總長_m": st.column_config.NumberColumn("實際總長 (m)", format="%.2f", disabled=True),
@@ -294,7 +259,7 @@ if uploaded_file is not None:
         type="primary",
     )
 
-    # 分頁與圖則預覽
+    # 分頁明細與圖則預覽
     with st.expander("🔍 查看各頁明細與圖則預覽"):
         tab1, tab2 = st.tabs(["分頁統計", "圖則預覽"])
         with tab1:
@@ -306,6 +271,7 @@ if uploaded_file is not None:
                     實際總長_ft=("實際長度(ft)", "sum"),
                 )
             )
+            page_summary.insert(2, "計算比例", scale_label)
             st.dataframe(page_summary, use_container_width=True, hide_index=True)
 
         with tab2:
