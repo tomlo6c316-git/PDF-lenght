@@ -312,4 +312,70 @@ if uploaded_file is not None:
         hide_index=True,
         column_config={
             "顏色": st.column_config.ImageColumn("顏色", width="small"),
-            "項目名稱": st.column_config.TextColumn("項目名稱（可編輯
+            "項目名稱": st.column_config.TextColumn("項目名稱（可編輯）"),
+            "線段數目": st.column_config.NumberColumn("線段數目", disabled=True),
+            "實際總長_m": st.column_config.NumberColumn("實際總長 (m)", format="%.2f", disabled=True),
+            "面積_m2": st.column_config.NumberColumn("面積 (m²)", format="%.2f", disabled=True),
+            "佔總面積(%)": st.column_config.NumberColumn("佔總面積 (%)", format="%.1f%%", disabled=True),
+            "顏色碼": st.column_config.TextColumn("顏色碼", disabled=True),
+        },
+    )
+
+    # 匯出 Excel
+    export_summary = edited_summary.drop(columns=["顏色"]).copy()
+    export_summary.insert(1, "計算比例", scale_label)
+    export_summary.insert(2, "高度(m)", wall_height)
+    export_summary = export_summary.rename(
+        columns={
+            "實際總長_m": "實際總長(m)",
+            "面積_m2": "面積(m²)",
+        }
+    )
+
+    export_detail = df_calc[["頁數", "類型", "顏色碼", "項目名稱", "計算比例", "高度(m)", "實際長度(m)", "面積(m²)"]]
+
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        export_summary.to_excel(writer, index=False, sheet_name="分色總匯")
+        export_detail.to_excel(writer, index=False, sheet_name="逐條明細")
+
+    st.download_button(
+        label="📥 下載 Excel 報表 (.xlsx)",
+        data=output.getvalue(),
+        file_name=f"{uploaded_file.name.rsplit('.', 1)[0]}_面積統計.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary",
+    )
+
+    # 分頁明細與圖則預覽
+    with st.expander("🔍 查看各頁明細與圖則預覽"):
+        tab1, tab2 = st.tabs(["分頁統計", "圖則預覽"])
+        with tab1:
+            page_summary = (
+                df_calc.groupby(["頁數", "顏色碼", "項目名稱"], as_index=False)
+                .agg(
+                    線段數目=("圖面長度(mm)", "count"),
+                    實際總長_m=("實際長度(m)", "sum"),
+                    面積_m2=("面積(m²)", "sum"),
+                )
+            )
+            page_summary["_排序權重"] = page_summary["項目名稱"].map(lambda name: PRIORITY_ORDER.get(name, 99))
+            page_summary = (
+                page_summary.sort_values(by=["頁數", "_排序權重", "面積_m2"], ascending=[True, True, False])
+                .drop(columns=["_排序權重"])
+                .reset_index(drop=True)
+            )
+            st.dataframe(
+                page_summary,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "實際總長_m": st.column_config.NumberColumn("實際總長 (m)", format="%.2f"),
+                    "面積_m2": st.column_config.NumberColumn("面積 (m²)", format="%.2f"),
+                },
+            )
+
+        with tab2:
+            preview_page = st.selectbox("選擇預覽頁數", options=selected_pages)
+            img_bytes = render_page_image(pdf_bytes, preview_page)
+            st.image(img_bytes, caption=f"第 {preview_page} 頁預覽", use_container_width=True)
