@@ -24,7 +24,8 @@ COLOR_MEANING_MAP = {
 }
 
 # 只計算總長度、總面積及百分比的 4 個核心項目
-CORE_ITEMS = {"完成雙邊板", "完成塞棉", "完成單邊板", "完成起架"}
+# 只計算總長度、總面積及百分比的 5 個項目
+CORE_ITEMS = {"完成雙邊板", "完成塞棉", "完成單邊板", "完成起架", "未完成"}
 
 # 指定排頭位次序（數字越細越排前）
 PRIORITY_ORDER = {
@@ -286,8 +287,8 @@ if uploaded_file is not None:
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("當前計算比例", scale_label)
     col2.metric("設定高度", f"{wall_height:.2f} m")
-    col3.metric("4項工程總長度", f"{core_total_length_m:.2f} m")
-    col4.metric("4項工程總面積", f"{core_total_area_m2:.2f} m²")
+    col3.metric("5項工程總長度", f"{core_total_length_m:.2f} m")
+    col4.metric("5項工程總面積", f"{core_total_area_m2:.2f} m²")
 
     st.divider()
 
