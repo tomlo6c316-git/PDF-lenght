@@ -23,6 +23,9 @@ COLOR_MEANING_MAP = {
     "#666666": "其它",
 }
 
+# 只計算總長度、總面積及百分比的 4 個核心項目
+CORE_ITEMS = {"完成雙邊板", "完成塞棉", "完成單邊板", "完成起架"}
+
 # 指定排頭位次序（數字越細越排前）
 PRIORITY_ORDER = {
     "完成雙邊板": 1,
@@ -131,7 +134,7 @@ def render_page_image(pdf_bytes, page_num, dpi=150):
 
 # ================= 主介面 =================
 st.title("📏 PDF 分色自動度數及面積統計")
-st.caption("只計算 PDF Expert 畫出的直線（Line）及折線（PolyLine），自動按顏色分類並計算長度、面積及百分比。")
+st.caption("只計算 PDF Expert 畫出的直線（Line）及折線（PolyLine）。總長度、總面積及百分比僅統計 4 項核心進度。")
 
 uploaded_file = st.file_uploader("上載 PDF 檔案", type=["pdf"])
 
@@ -254,10 +257,17 @@ if uploaded_file is not None:
         )
     )
 
-    total_length_m = summary["實際總長_m"].sum()
-    total_area_m2 = summary["面積_m2"].sum()
+    # 僅統計 4 項核心進度作為總長度、總面積及百分比分母
+    core_mask = summary["項目名稱"].isin(CORE_ITEMS)
+    core_total_length_m = summary.loc[core_mask, "實際總長_m"].sum()
+    core_total_area_m2 = summary.loc[core_mask, "面積_m2"].sum()
 
-    summary["佔總面積(%)"] = (summary["面積_m2"] / total_area_m2 * 100.0) if total_area_m2 > 0 else 0.0
+    def calc_core_pct(row):
+        if row["項目名稱"] in CORE_ITEMS and core_total_area_m2 > 0:
+            return (row["面積_m2"] / core_total_area_m2) * 100.0
+        return None
+
+    summary["佔總面積(%)"] = summary.apply(calc_core_pct, axis=1)
 
     # 按指定頭位次序排序，其餘按面積由大至小排
     summary["_排序權重"] = summary["項目名稱"].map(lambda name: PRIORITY_ORDER.get(name, 99))
@@ -272,27 +282,27 @@ if uploaded_file is not None:
 
     st.divider()
 
-    # 頂部總覽指標
+    # 頂部總覽指標（只計 4 項核心工程）
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("當前計算比例", scale_label)
     col2.metric("設定高度", f"{wall_height:.2f} m")
-    col3.metric("全圖實際總長", f"{total_length_m:.2f} m")
-    col4.metric("全圖總面積", f"{total_area_m2:.2f} m²")
+    col3.metric("4項工程總長度", f"{core_total_length_m:.2f} m")
+    col4.metric("4項工程總面積", f"{core_total_area_m2:.2f} m²")
 
     st.divider()
 
-    # 顏色圖例快速總覽（已按頭位次序排列）
+    # 顏色圖例快速總覽
     st.subheader(f"🎨 分色進度及面積總匯（比例 {scale_label} ｜ 高度 {wall_height:.2f} m）")
-    swatch_html = " ".join(
-        [
+    swatch_items = []
+    for _, row in summary.iterrows():
+        pct_text = f"（{row['佔總面積(%)']:.1f}%）" if pd.notna(row["佔總面積(%)"]) else "（不計入總數）"
+        swatch_items.append(
             f"<span style='display:inline-flex;align-items:center;margin-right:18px;margin-bottom:10px;'>"
             f"<span style='width:18px;height:18px;background:{row['顏色碼']};display:inline-block;"
             f"border:1px solid #888;border-radius:3px;margin-right:6px;'></span>"
-            f"<b>{row['項目名稱']}</b>：{row['面積_m2']:.2f} m²（{row['佔總面積(%)']:.1f}%）</span>"
-            for _, row in summary.iterrows()
-        ]
-    )
-    st.markdown(swatch_html, unsafe_allow_html=True)
+            f"<b>{row['項目名稱']}</b>：{row['面積_m2']:.2f} m²{pct_text}</span>"
+        )
+    st.markdown(" ".join(swatch_items), unsafe_allow_html=True)
 
     # 顯示及可編輯表格
     display_cols = ["顏色", "項目名稱", "線段數目", "實際總長_m", "面積_m2", "佔總面積(%)", "顏色碼"]
@@ -302,70 +312,4 @@ if uploaded_file is not None:
         hide_index=True,
         column_config={
             "顏色": st.column_config.ImageColumn("顏色", width="small"),
-            "項目名稱": st.column_config.TextColumn("項目名稱（可編輯）"),
-            "線段數目": st.column_config.NumberColumn("線段數目", disabled=True),
-            "實際總長_m": st.column_config.NumberColumn("實際總長 (m)", format="%.2f", disabled=True),
-            "面積_m2": st.column_config.NumberColumn("面積 (m²)", format="%.2f", disabled=True),
-            "佔總面積(%)": st.column_config.NumberColumn("佔總面積 (%)", format="%.1f%%", disabled=True),
-            "顏色碼": st.column_config.TextColumn("顏色碼", disabled=True),
-        },
-    )
-
-    # 匯出 Excel（移除圖片欄，加入比例與高度方便存檔）
-    export_summary = edited_summary.drop(columns=["顏色"]).copy()
-    export_summary.insert(1, "計算比例", scale_label)
-    export_summary.insert(2, "高度(m)", wall_height)
-    export_summary = export_summary.rename(
-        columns={
-            "實際總長_m": "實際總長(m)",
-            "面積_m2": "面積(m²)",
-        }
-    )
-
-    export_detail = df_calc[["頁數", "類型", "顏色碼", "項目名稱", "計算比例", "高度(m)", "實際長度(m)", "面積(m²)"]]
-
-    output = io.BytesIO()
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        export_summary.to_excel(writer, index=False, sheet_name="分色總匯")
-        export_detail.to_excel(writer, index=False, sheet_name="逐條明細")
-
-    st.download_button(
-        label="📥 下載 Excel 報表 (.xlsx)",
-        data=output.getvalue(),
-        file_name=f"{uploaded_file.name.rsplit('.', 1)[0]}_面積統計.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        type="primary",
-    )
-
-    # 分頁明細與圖則預覽
-    with st.expander("🔍 查看各頁明細與圖則預覽"):
-        tab1, tab2 = st.tabs(["分頁統計", "圖則預覽"])
-        with tab1:
-            page_summary = (
-                df_calc.groupby(["頁數", "顏色碼", "項目名稱"], as_index=False)
-                .agg(
-                    線段數目=("圖面長度(mm)", "count"),
-                    實際總長_m=("實際長度(m)", "sum"),
-                    面積_m2=("面積(m²)", "sum"),
-                )
-            )
-            page_summary["_排序權重"] = page_summary["項目名稱"].map(lambda name: PRIORITY_ORDER.get(name, 99))
-            page_summary = (
-                page_summary.sort_values(by=["頁數", "_排序權重", "面積_m2"], ascending=[True, True, False])
-                .drop(columns=["_排序權重"])
-                .reset_index(drop=True)
-            )
-            st.dataframe(
-                page_summary,
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "實際總長_m": st.column_config.NumberColumn("實際總長 (m)", format="%.2f"),
-                    "面積_m2": st.column_config.NumberColumn("面積 (m²)", format="%.2f"),
-                },
-            )
-
-        with tab2:
-            preview_page = st.selectbox("選擇預覽頁數", options=selected_pages)
-            img_bytes = render_page_image(pdf_bytes, preview_page)
-            st.image(img_bytes, caption=f"第 {preview_page} 頁預覽", use_container_width=True)
+            "項目名稱": st.column_config.TextColumn("項目名稱（可編輯
