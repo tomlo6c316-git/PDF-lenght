@@ -168,11 +168,13 @@ def build_floor_comparison(
     df_style, floor_order, height_map, is_dashed=False, reserved_color=None, reserved_name="未交場"
 ):
     """
-    根據 5 種主要顏色建立「各層進度比較表」（套用自訂累計長度及百分比公式）
+    根據主要顏色建立「各層進度比較表」（實線 5 色、虛線 4 色，套用自訂累計長度及百分比公式）
     """
     df_main = df_style[df_style["是否主色"]].copy()
     if df_main.empty:
         return pd.DataFrame(), pd.DataFrame(), []
+
+    stage_list = DASHED_STAGE_LIST if is_dashed else MAIN_STAGE_LIST
 
     pivot_area = (
         df_main.pivot_table(
@@ -183,7 +185,7 @@ def build_floor_comparison(
             fill_value=0.0,
         )
         .reindex(index=floor_order, fill_value=0.0)
-        .reindex(columns=MAIN_STAGE_LIST, fill_value=0.0)
+        .reindex(columns=stage_list, fill_value=0.0)
     )
 
     pivot_area = pivot_area[pivot_area.sum(axis=1) > 0]
@@ -199,7 +201,7 @@ def build_floor_comparison(
             fill_value=0.0,
         )
         .reindex(index=pivot_area.index, fill_value=0.0)
-        .reindex(columns=MAIN_STAGE_LIST, fill_value=0.0)
+        .reindex(columns=stage_list, fill_value=0.0)
     )
 
     reserved_len_by_floor = pd.Series(0.0, index=pivot_area.index)
@@ -215,44 +217,24 @@ def build_floor_comparison(
     export_rows = []
     bar_data = []
 
-    def calc_row_metrics(l_double, l_wool, l_single, l_frame, l_unfin, total_len, h_val, res_len):
-        """套用自訂長度與百分比公式"""
-        denom_dw = l_double + l_wool
-        denom_ws = l_wool + l_single
-
-        # 1. 完成雙邊板
+    def calc_row_metrics(l_double, l_wool, l_single, l_frame, l_unfin, total_len, res_len):
+        """套用最新累計長度與百分比公式（分母統一為該層總長度）"""
         double_len = l_double
-        double_pct = (l_double / denom_dw * 100.0) if denom_dw > 0 else 0.0
-
-        # 2. 完成塞棉（累計長度 = 塞棉 + 雙邊板；百分比 = 原始塞棉 / (塞棉 + 雙邊板)）
         wool_len = l_wool + l_double
-        wool_pct = (l_wool / denom_dw * 100.0) if denom_dw > 0 else 0.0
-
-        # 3. 完成單邊板（累計長度 = 塞棉 + 單邊板；百分比 = 原始單邊板 / (塞棉 + 單邊板)）
-        single_len = l_wool + l_single
-        single_pct = (l_single / denom_ws * 100.0) if denom_ws > 0 else 0.0
-
-        # 4. 完成起架（完成起架 / (完成起架 + 未完成)） / 5. 未完成（佔 5 色總長度）
-        denom_fu = l_frame + l_unfin
-        frame_len = l_frame
-        frame_pct = (l_frame / denom_fu * 100.0) if denom_fu > 0 else 0.0
+        single_len = l_single + l_double
+        frame_len = l_frame + l_double
         unfin_len = l_unfin
-        unfin_pct = (l_unfin / total_len * 100.0) if total_len > 0 else 0.0
 
-        # 6. 預留項目（佔 5 色總長度）
-        res_pct = (res_len / total_len * 100.0) if total_len > 0 else 0.0
-
-        # 7. 完成石膏板百分比（雙邊板 / 5色總長度）
-        board_done_pct = (l_double / total_len * 100.0) if total_len > 0 else 0.0
+        def to_pct(val):
+            return (val / total_len * 100.0) if total_len > 0 else 0.0
 
         return {
-            "完成雙邊板": (double_len, double_pct),
-            "完成塞棉": (wool_len, wool_pct),
-            "完成單邊板": (single_len, single_pct),
-            "完成起架": (frame_len, frame_pct),
-            "未完成": (unfin_len, unfin_pct),
-            "res_pct": res_pct,
-            "board_done_pct": board_done_pct,
+            "完成雙邊板": (double_len, to_pct(double_len)),
+            "完成塞棉": (wool_len, to_pct(wool_len)),
+            "完成單邊板": (single_len, to_pct(single_len)),
+            "完成起架": (frame_len, to_pct(frame_len)),
+            "未完成": (unfin_len, to_pct(unfin_len)),
+            "res_pct": to_pct(res_len),
         }
 
     # 逐層計算
@@ -264,34 +246,34 @@ def build_floor_comparison(
 
         l_double = float(pivot_len.loc[floor, "完成雙邊板"])
         l_wool = float(pivot_len.loc[floor, "完成塞棉"])
-        l_single = float(pivot_len.loc[floor, "完成單邊板"])
+        l_single = float(pivot_len.loc[floor, "完成單邊板"]) if "完成單邊板" in pivot_len.columns else 0.0
         l_frame = float(pivot_len.loc[floor, "完成起架"])
         l_unfin = float(pivot_len.loc[floor, "未完成"])
 
-        m = calc_row_metrics(l_double, l_wool, l_single, l_frame, l_unfin, total_len, h_val, res_len)
+        m = calc_row_metrics(l_double, l_wool, l_single, l_frame, l_unfin, total_len, res_len)
 
         d_row = {
             "樓層": floor,
             "高度 (m)": f"{h_val:.2f}",
-            "5色總長度 (m)": round(total_len, 2),
-            "5色總面積 (m²)": round(total_area, 2),
+            "總長度 (m)": round(total_len, 2),
+            "總面積 (m²)": round(total_area, 2),
         }
         e_row = {
             "樓層": floor,
             "高度(m)": round(h_val, 2),
-            "5色總長度(m)": round(total_len, 2),
-            "5色總面積(m²)": round(total_area, 2),
+            "總長度(m)": round(total_len, 2),
+            "總面積(m²)": round(total_area, 2),
         }
 
         segments = []
-        for stage in MAIN_STAGE_LIST:
+        for stage in stage_list:
             s_len, s_pct = m[stage]
             col_name = f"{prefix}{stage}"
             d_row[col_name] = f"{s_len:.1f} m ({s_pct:.1f}%)"
             e_row[f"{col_name}_長度(m)"] = round(s_len, 2)
             e_row[f"{col_name}_佔比(%)"] = round(s_pct, 1)
 
-            # 進度條維持以原始 5 色面積佔比繪製（合計 100%）
+            # 堆疊進度條維持以原始面積佔比繪製（合計 100%）
             raw_area = float(pivot_area.loc[floor, stage])
             raw_pct = (raw_area / total_area * 100.0) if total_area > 0 else 0.0
             segments.append((stage, STAGE_TO_COLOR[stage], raw_pct, raw_area))
@@ -299,10 +281,6 @@ def build_floor_comparison(
         d_row[f"{res_col_label} (%)"] = f"{res_len:.1f} m ({m['res_pct']:.1f}%)" if reserved_color else "0.0% (未指定色)"
         e_row[f"{res_col_label}_長度(m)"] = round(res_len, 2)
         e_row[f"{res_col_label}_佔總長(%)"] = round(m["res_pct"], 1)
-
-        # 最後一欄：完成石膏板百分比
-        d_row["完成石膏板 (%)"] = f"{m['board_done_pct']:.1f}%"
-        e_row["完成石膏板(%)"] = round(m["board_done_pct"], 1)
 
         display_rows.append(d_row)
         export_rows.append(e_row)
@@ -315,26 +293,26 @@ def build_floor_comparison(
 
     g_double = float(pivot_len["完成雙邊板"].sum())
     g_wool = float(pivot_len["完成塞棉"].sum())
-    g_single = float(pivot_len["完成單邊板"].sum())
+    g_single = float(pivot_len["完成單邊板"].sum()) if "完成單邊板" in pivot_len.columns else 0.0
     g_frame = float(pivot_len["完成起架"].sum())
     g_unfin = float(pivot_len["未完成"].sum())
 
-    gm = calc_row_metrics(g_double, g_wool, g_single, g_frame, g_unfin, grand_len, 0.0, grand_res_len)
+    gm = calc_row_metrics(g_double, g_wool, g_single, g_frame, g_unfin, grand_len, grand_res_len)
 
     d_total = {
         "樓層": "【全盤總計】",
         "高度 (m)": "-",
-        "5色總長度 (m)": round(grand_len, 2),
-        "5色總面積 (m²)": round(grand_area, 2),
+        "總長度 (m)": round(grand_len, 2),
+        "總面積 (m²)": round(grand_area, 2),
     }
     e_total = {
         "樓層": "【全盤總計】",
         "高度(m)": "-",
-        "5色總長度(m)": round(grand_len, 2),
-        "5色總面積(m²)": round(grand_area, 2),
+        "總長度(m)": round(grand_len, 2),
+        "總面積(m²)": round(grand_area, 2),
     }
     total_segments = []
-    for stage in MAIN_STAGE_LIST:
+    for stage in stage_list:
         s_len, s_pct = gm[stage]
         col_name = f"{prefix}{stage}"
         d_total[col_name] = f"{s_len:.1f} m ({s_pct:.1f}%)"
@@ -348,9 +326,6 @@ def build_floor_comparison(
     d_total[f"{res_col_label} (%)"] = f"{grand_res_len:.1f} m ({gm['res_pct']:.1f}%)" if reserved_color else "0.0% (未指定色)"
     e_total[f"{res_col_label}_長度(m)"] = round(grand_res_len, 2)
     e_total[f"{res_col_label}_佔總長(%)"] = round(gm["res_pct"], 1)
-
-    d_total["完成石膏板 (%)"] = f"{gm['board_done_pct']:.1f}%"
-    e_total["完成石膏板(%)"] = round(gm["board_done_pct"], 1)
 
     display_rows.append(d_total)
     export_rows.append(e_total)
