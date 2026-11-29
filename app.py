@@ -138,7 +138,7 @@ def render_page_image(pdf_bytes, page_num, dpi=150):
     return img_bytes
 
 
-def render_style_section(df_sub, section_title, is_dashed, scale_label, wall_height, editor_key):
+def render_style_section(df_sub, section_title, is_dashed, scale_label, section_height, editor_key):
     """獨立計算並顯示「實線」或「虛線 (Furring)」區塊（只含 5 種主色）"""
     st.subheader(section_title)
 
@@ -174,10 +174,11 @@ def render_style_section(df_sub, section_title, is_dashed, scale_label, wall_hei
     summary.insert(0, "顏色", summary["顏色碼"].map(lambda c: make_color_swatch_uri(c, is_dashed=is_dashed)))
 
     # 該類別的獨立總計卡片
-    m1, m2 = st.columns(2)
+    m1, m2, m3 = st.columns(3)
     label_prefix = "Furring（虛線）" if is_dashed else "實線"
-    m1.metric(f"{label_prefix}工程總長度", f"{total_length_m:.2f} m")
-    m2.metric(f"{label_prefix}工程總面積", f"{total_area_m2:.2f} m²")
+    m1.metric(f"{label_prefix}設定高度", f"{section_height:.2f} m")
+    m2.metric(f"{label_prefix}工程總長度", f"{total_length_m:.2f} m")
+    m3.metric(f"{label_prefix}工程總面積", f"{total_area_m2:.2f} m²")
 
     # 顏色圖例快速總覽
     swatch_items = []
@@ -213,7 +214,7 @@ def render_style_section(df_sub, section_title, is_dashed, scale_label, wall_hei
     # 準備匯出 Excel 用的表格
     export_df = edited_df.drop(columns=["顏色"]).copy()
     export_df.insert(1, "計算比例", scale_label)
-    export_df.insert(2, "高度(m)", wall_height)
+    export_df.insert(2, "高度(m)", section_height)
     export_df = export_df.rename(
         columns={
             "實際總長_m": "實際總長(m)",
@@ -225,7 +226,7 @@ def render_style_section(df_sub, section_title, is_dashed, scale_label, wall_hei
 
 # ================= 主介面 =================
 st.title("📏 PDF 分色自動度數及面積統計（實線／虛線獨立計算）")
-st.caption("只計算及顯示 5 種主要顏色的直線（Line）及折線（PolyLine），實線與虛線（Furring）獨立統計。")
+st.caption("只計算及顯示 5 種主要顏色的直線（Line）及折線（PolyLine），實線與虛線（Furring）各自獨立設定高度並計算面積。")
 
 uploaded_file = st.file_uploader("上載 PDF 檔案", type=["pdf"])
 
@@ -257,7 +258,7 @@ if uploaded_file is not None:
         )
         st.stop()
 
-    # ================= 比例尺與高度設定區 =================
+    # ================= 比例尺與獨立高度設定區 =================
     st.subheader("📐 比例尺與高度設定")
     scale_mode = st.radio(
         "選擇比例設定方式",
@@ -270,7 +271,7 @@ if uploaded_file is not None:
     scale_ratio = 100.0
 
     if scale_mode == "手動輸入比例":
-        c1, c2, c3 = st.columns([2, 2, 3])
+        c1, c2, c3 = st.columns(3)
         with c1:
             scale_ratio = st.number_input(
                 "輸入圖則比例（1 : X）",
@@ -281,20 +282,23 @@ if uploaded_file is not None:
                 help="例如 1:100 輸入 100；1:50 輸入 50",
             )
         with c2:
-            wall_height = st.number_input(
-                "輸入牆身高度（米 m）",
+            solid_height = st.number_input(
+                "實線牆身高度（米 m）",
                 min_value=0.01,
                 value=3.00,
                 step=0.10,
                 format="%.2f",
             )
         with c3:
-            st.info(
-                f"當前設定：比例 **1 : {scale_ratio:g}** ｜ 高度 **{wall_height:.2f} m**\n\n"
-                f"換算：圖面 1 mm ＝ 實際 {(scale_ratio / 1000.0):.4f} m"
+            furring_height = st.number_input(
+                "虛線 Furring 高度（米 m）",
+                min_value=0.01,
+                value=3.00,
+                step=0.10,
+                format="%.2f",
             )
     else:
-        c1, c2, c3 = st.columns([2, 2, 2])
+        c1, c2, c3, c4 = st.columns(4)
         with c1:
             ref_color = st.selectbox(
                 "選擇參考線顏色",
@@ -304,8 +308,16 @@ if uploaded_file is not None:
         with c2:
             ref_real_m = st.number_input("參考線實際長度 (m)", min_value=0.01, value=6.0, step=0.5)
         with c3:
-            wall_height = st.number_input(
-                "輸入牆身高度 (m)",
+            solid_height = st.number_input(
+                "實線牆身高度 (m)",
+                min_value=0.01,
+                value=3.00,
+                step=0.10,
+                format="%.2f",
+            )
+        with c4:
+            furring_height = st.number_input(
+                "虛線 Furring 高度 (m)",
                 min_value=0.01,
                 value=3.00,
                 step=0.10,
@@ -320,8 +332,12 @@ if uploaded_file is not None:
         scale_ratio = (ref_real_m * 1000.0) / ref_mm if ref_mm > 0 else 100.0
 
     scale_label = f"1 : {scale_ratio:.2f}".rstrip("0").rstrip(".")
+    st.info(
+        f"當前比例：**{scale_label}**（圖面 1 mm ＝ 實際 {(scale_ratio / 1000.0):.4f} m）"
+        f" ｜ 實線高度：**{solid_height:.2f} m** ｜ Furring 高度：**{furring_height:.2f} m**"
+    )
 
-    # ================= 只保留 5 種主要顏色 =================
+    # ================= 只保留 5 種主要顏色並分別計面積 =================
     df_calc = df_raw[df_raw["顏色碼"].isin(MAIN_COLOR_MAP.keys())].copy()
 
     if df_calc.empty:
@@ -334,9 +350,9 @@ if uploaded_file is not None:
         axis=1,
     )
     df_calc["計算比例"] = scale_label
-    df_calc["高度(m)"] = wall_height
+    df_calc["高度(m)"] = df_calc["線條樣式"].map(lambda s: furring_height if s == "虛線" else solid_height)
     df_calc["實際長度(m)"] = (df_calc["圖面長度(mm)"] * scale_ratio) / 1000.0
-    df_calc["面積(m²)"] = df_calc["實際長度(m)"] * wall_height
+    df_calc["面積(m²)"] = df_calc["實際長度(m)"] * df_calc["高度(m)"]
 
     # 拆分為「實線」與「虛線」兩份資料
     df_solid = df_calc[df_calc["線條樣式"] == "實線"].copy()
@@ -347,10 +363,10 @@ if uploaded_file is not None:
     # 1. 實線獨立區塊
     export_solid = render_style_section(
         df_sub=df_solid,
-        section_title=f"➖ 實線分色統計（比例 {scale_label} ｜ 高度 {wall_height:.2f} m）",
+        section_title=f"➖ 實線分色統計（比例 {scale_label} ｜ 高度 {solid_height:.2f} m）",
         is_dashed=False,
         scale_label=scale_label,
-        wall_height=wall_height,
+        section_height=solid_height,
         editor_key="solid_editor",
     )
 
@@ -359,10 +375,10 @@ if uploaded_file is not None:
     # 2. 虛線 (Furring) 獨立區塊
     export_dashed = render_style_section(
         df_sub=df_dashed,
-        section_title=f"┄ 虛線 Furring 分色統計（比例 {scale_label} ｜ 高度 {wall_height:.2f} m）",
+        section_title=f"┄ 虛線 Furring 分色統計（比例 {scale_label} ｜ 高度 {furring_height:.2f} m）",
         is_dashed=True,
         scale_label=scale_label,
-        wall_height=wall_height,
+        section_height=furring_height,
         editor_key="dashed_editor",
     )
 
@@ -394,7 +410,7 @@ if uploaded_file is not None:
         tab1, tab2 = st.tabs(["分頁統計", "圖則預覽"])
         with tab1:
             page_summary = (
-                df_calc.groupby(["頁數", "線條樣式", "顏色碼", "基礎名稱", "項目名稱"], as_index=False)
+                df_calc.groupby(["頁數", "線條樣式", "顏色碼", "基礎名稱", "項目名稱", "高度(m)"], as_index=False)
                 .agg(
                     線段數目=("圖面長度(mm)", "count"),
                     實際總長_m=("實際長度(m)", "sum"),
@@ -416,6 +432,7 @@ if uploaded_file is not None:
                 use_container_width=True,
                 hide_index=True,
                 column_config={
+                    "高度(m)": st.column_config.NumberColumn("高度 (m)", format="%.2f"),
                     "實際總長_m": st.column_config.NumberColumn("實際總長 (m)", format="%.2f"),
                     "面積_m2": st.column_config.NumberColumn("面積 (m²)", format="%.2f"),
                 },
