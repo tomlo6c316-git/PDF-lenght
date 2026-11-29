@@ -231,9 +231,10 @@ def build_floor_comparison(
         single_len = l_wool + l_single
         single_pct = (l_single / denom_ws * 100.0) if denom_ws > 0 else 0.0
 
-        # 4. 完成起架 / 5. 未完成（佔 5 色總長度）
+        # 4. 完成起架（完成起架 / (完成起架 + 未完成)） / 5. 未完成（佔 5 色總長度）
+        denom_fu = l_frame + l_unfin
         frame_len = l_frame
-        frame_pct = (l_frame / total_len * 100.0) if total_len > 0 else 0.0
+        frame_pct = (l_frame / denom_fu * 100.0) if denom_fu > 0 else 0.0
         unfin_len = l_unfin
         unfin_pct = (l_unfin / total_len * 100.0) if total_len > 0 else 0.0
 
