@@ -5,12 +5,13 @@ import fitz  # PyMuPDF
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title="PDF 分色自動度數工具", layout="wide")
+st.set_page_config(page_title="PDF 分色自動度數及各層進度比較", layout="wide")
 
 PT_TO_MM = 25.4 / 72.0  # 1 PDF point = 0.352777... mm
 ALLOWED_TYPES = {"Line", "PolyLine"}
+MAX_FILES = 10
 
-# 只計算及顯示的 5 種主要顏色
+# 5 種主要進度顏色（固定排序）
 MAIN_COLOR_MAP = {
     "#0255D6": "完成雙邊板",
     "#C243F3": "完成塞棉",
@@ -18,19 +19,32 @@ MAIN_COLOR_MAP = {
     "#FF4015": "完成起架",
     "#00FFFF": "未完成",
 }
+MAIN_STAGE_LIST = ["完成雙邊板", "完成塞棉", "完成單邊板", "完成起架", "未完成"]
+STAGE_TO_COLOR = {v: k for k, v in MAIN_COLOR_MAP.items()}
 
-# 指定排頭位次序
+# 其它已知顏色備註
+EXTRA_COLOR_MAP = {
+    "#000000": "改了石膏磚",
+    "#FFFFFF": "其它",
+    "#FF0000": "其它",
+    "#666666": "其它",
+}
+
+ALL_KNOWN_COLORS = {**MAIN_COLOR_MAP, **EXTRA_COLOR_MAP}
+
 PRIORITY_ORDER = {
     "完成雙邊板": 1,
     "完成塞棉": 2,
     "完成單邊板": 3,
     "完成起架": 4,
     "未完成": 5,
+    "改了石膏磚": 6,
+    "其它": 7,
 }
 
 
 def make_color_swatch_uri(hex_color, is_dashed=False):
-    """產生內嵌於表格的色塊圖片（實線顯示實色方塊，虛線顯示虛線條）"""
+    """產生內嵌於表格的色塊圖片"""
     if is_dashed:
         svg = (
             f'<svg xmlns="http://www.w3.org/2000/svg" width="52" height="22">'
@@ -52,12 +66,12 @@ def rgb_to_hex(color_tuple):
     """將 PyMuPDF 的顏色數值 (0~1) 轉換為標準 #RRGGBB"""
     if not color_tuple:
         return "#000000"
-    if len(color_tuple) == 1:  # Grayscale
+    if len(color_tuple) == 1:
         g = color_tuple[0]
         r, g, b = g, g, g
-    elif len(color_tuple) == 3:  # RGB
+    elif len(color_tuple) == 3:
         r, g, b = color_tuple
-    elif len(color_tuple) == 4:  # CMYK
+    elif len(color_tuple) == 4:
         c, m, y, k = color_tuple
         r = (1 - c) * (1 - k)
         g = (1 - m) * (1 - k)
@@ -83,13 +97,13 @@ def calc_polyline_length(points):
     return total
 
 
-def parse_pdf_lines(pdf_bytes, selected_pages):
-    """只掃描指定頁面的 Line 及 PolyLine 註解，並區分實線／虛線"""
+def parse_single_pdf(pdf_bytes, floor_name):
+    """掃描單份 PDF 內所有頁面的 Line 及 PolyLine 註解（計算所有顏色）"""
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     records = []
 
-    for page_num in selected_pages:
-        page = doc[page_num - 1]
+    for page_idx in range(len(doc)):
+        page = doc[page_idx]
         annots = page.annots()
         if not annots:
             continue
@@ -108,7 +122,6 @@ def parse_pdf_lines(pdf_bytes, selected_pages):
             stroke_color = colors.get("stroke") or colors.get("fill")
             hex_color = rgb_to_hex(stroke_color)
 
-            # 判斷實線或虛線
             border = annot.border or {}
             dashes = border.get("dashes")
             is_dashed = bool(dashes and any(d > 0 for d in dashes))
@@ -116,7 +129,8 @@ def parse_pdf_lines(pdf_bytes, selected_pages):
 
             records.append(
                 {
-                    "頁數": page_num,
+                    "樓層": floor_name,
+                    "頁數": page_idx + 1,
                     "類型": annot_type,
                     "線條樣式": line_style,
                     "顏色碼": hex_color,
@@ -125,7 +139,7 @@ def parse_pdf_lines(pdf_bytes, selected_pages):
             )
 
     doc.close()
-    return pd.DataFrame(records)
+    return records
 
 
 def render_page_image(pdf_bytes, page_num, dpi=150):
@@ -138,81 +152,271 @@ def render_page_image(pdf_bytes, page_num, dpi=150):
     return img_bytes
 
 
-def render_style_section(df_sub, section_title, is_dashed, scale_label, section_height, editor_key):
-    """獨立計算並顯示「實線」或「虛線 (Furring)」區塊（只含 5 種主色）"""
+def build_floor_comparison(df_style, floor_order, is_dashed=False, reserved_color=None, reserved_name="未交場"):
+    """
+    根據 5 種主要顏色建立「各層進度比較表」，並附加預留項目（如未交場）佔整層長度的百分比
+    回傳：(顯示用 DataFrame, 匯出用 DataFrame, 視覺進度條資料)
+    """
+    df_main = df_style[df_style["是否主色"]].copy()
+    if df_main.empty:
+        return pd.DataFrame(), pd.DataFrame(), []
+
+    # 5 種主色的面積與長度樞紐表
+    pivot_area = (
+        df_main.pivot_table(
+            index="樓層",
+            columns="基礎名稱",
+            values="面積(m²)",
+            aggfunc="sum",
+            fill_value=0.0,
+        )
+        .reindex(index=floor_order, fill_value=0.0)
+        .reindex(columns=MAIN_STAGE_LIST, fill_value=0.0)
+    )
+
+    pivot_area = pivot_area[pivot_area.sum(axis=1) > 0]
+    if pivot_area.empty:
+        return pd.DataFrame(), pd.DataFrame(), []
+
+    pivot_len = (
+        df_main.pivot_table(
+            index="樓層",
+            columns="基礎名稱",
+            values="實際長度(m)",
+            aggfunc="sum",
+            fill_value=0.0,
+        )
+        .reindex(index=pivot_area.index, fill_value=0.0)
+        .reindex(columns=MAIN_STAGE_LIST, fill_value=0.0)
+    )
+
+    # 計算預留項目（如未交場）在各層的長度
+    reserved_len_by_floor = pd.Series(0.0, index=pivot_area.index)
+    if reserved_color:
+        df_res = df_style[df_style["顏色碼"] == reserved_color]
+        if not df_res.empty:
+            res_grouped = df_res.groupby("樓層")["實際長度(m)"].sum()
+            reserved_len_by_floor = res_grouped.reindex(pivot_area.index, fill_value=0.0)
+
+    prefix = "furring " if is_dashed else ""
+    res_col_label = f"{prefix}{reserved_name}"
+    display_rows = []
+    export_rows = []
+    bar_data = []
+
+    for floor in pivot_area.index:
+        total_area = float(pivot_area.loc[floor].sum())
+        total_len = float(pivot_len.loc[floor].sum())
+        res_len = float(reserved_len_by_floor.loc[floor])
+        res_pct = (res_len / total_len * 100.0) if total_len > 0 else 0.0
+
+        d_row = {
+            "樓層": floor,
+            "總長度 (m)": round(total_len, 2),
+            "總面積 (m²)": round(total_area, 2),
+        }
+        e_row = {
+            "樓層": floor,
+            "總長度(m)": round(total_len, 2),
+            "總面積(m²)": round(total_area, 2),
+        }
+
+        segments = []
+        for stage in MAIN_STAGE_LIST:
+            area_val = float(pivot_area.loc[floor, stage])
+            pct_val = (area_val / total_area * 100.0) if total_area > 0 else 0.0
+            col_name = f"{prefix}{stage}"
+            d_row[col_name] = f"{area_val:.1f} m² ({pct_val:.1f}%)"
+            e_row[f"{col_name}_面積(m²)"] = round(area_val, 2)
+            e_row[f"{col_name}_佔比(%)"] = round(pct_val, 1)
+            segments.append((stage, STAGE_TO_COLOR[stage], pct_val, area_val))
+
+        # 加入預留項目欄位（長度 / 該層總長度 %）
+        d_row[f"{res_col_label} (%)"] = f"{res_len:.1f} m ({res_pct:.1f}%)" if reserved_color else "0.0% (未指定色)"
+        e_row[f"{res_col_label}_長度(m)"] = round(res_len, 2)
+        e_row[f"{res_col_label}_佔總長(%)"] = round(res_pct, 1)
+
+        display_rows.append(d_row)
+        export_rows.append(e_row)
+        bar_data.append((floor, total_area, segments))
+
+    # 加入「全盤總計」列
+    grand_area = float(pivot_area.values.sum())
+    grand_len = float(pivot_len.values.sum())
+    grand_res_len = float(reserved_len_by_floor.sum())
+    grand_res_pct = (grand_res_len / grand_len * 100.0) if grand_len > 0 else 0.0
+
+    d_total = {
+        "樓層": "【全盤總計】",
+        "總長度 (m)": round(grand_len, 2),
+        "總面積 (m²)": round(grand_area, 2),
+    }
+    e_total = {
+        "樓層": "【全盤總計】",
+        "總長度(m)": round(grand_len, 2),
+        "總面積(m²)": round(grand_area, 2),
+    }
+    total_segments = []
+    for stage in MAIN_STAGE_LIST:
+        s_area = float(pivot_area[stage].sum())
+        s_pct = (s_area / grand_area * 100.0) if grand_area > 0 else 0.0
+        col_name = f"{prefix}{stage}"
+        d_total[col_name] = f"{s_area:.1f} m² ({s_pct:.1f}%)"
+        e_total[f"{col_name}_面積(m²)"] = round(s_area, 2)
+        e_total[f"{col_name}_佔比(%)"] = round(s_pct, 1)
+        total_segments.append((stage, STAGE_TO_COLOR[stage], s_pct, s_area))
+
+    d_total[f"{res_col_label} (%)"] = f"{grand_res_len:.1f} m ({grand_res_pct:.1f}%)" if reserved_color else "0.0% (未指定色)"
+    e_total[f"{res_col_label}_長度(m)"] = round(grand_res_len, 2)
+    e_total[f"{res_col_label}_佔總長(%)"] = round(grand_res_pct, 1)
+
+    display_rows.append(d_total)
+    export_rows.append(e_total)
+    bar_data.append(("【全盤總計】", grand_area, total_segments))
+
+    return pd.DataFrame(display_rows), pd.DataFrame(export_rows), bar_data
+
+
+def render_progress_bars(bar_data, is_dashed=False):
+    """用 5 種原色繪製各層堆疊進度條"""
+    prefix = "furring " if is_dashed else ""
+    legend_html = " ".join(
+        [
+            f"<span style='display:inline-flex;align-items:center;margin-right:14px;font-size:13px;'>"
+            f"<span style='width:14px;height:14px;background:{STAGE_TO_COLOR[s]};display:inline-block;"
+            f"border:1px solid #888;border-radius:3px;margin-right:5px;'></span>{prefix}{s}</span>"
+            for s in MAIN_STAGE_LIST
+        ]
+    )
+    st.markdown(f"<div style='margin-bottom:10px;'>{legend_html}</div>", unsafe_allow_html=True)
+
+    rows_html = []
+    for floor, total_area, segments in bar_data:
+        is_total = floor == "【全盤總計】"
+        font_weight = "700" if is_total else "500"
+        seg_html = ""
+        for stage, color, pct, area in segments:
+            if pct <= 0:
+                continue
+            text_color = "#000000" if color in ("#00FFFF", "#FEB43F") else "#FFFFFF"
+            label = f"{pct:.0f}%" if pct >= 7 else ""
+            seg_html += (
+                f"<div title='{prefix}{stage}: {area:.2f} m² ({pct:.1f}%)' "
+                f"style='width:{pct:.2f}%;background:{color};color:{text_color};"
+                f"font-size:11px;font-weight:600;display:flex;align-items:center;"
+                f"justify-content:center;overflow:hidden;white-space:nowrap;'>{label}</div>"
+            )
+        rows_html.append(
+            f"<div style='display:flex;align-items:center;margin-bottom:8px;'>"
+            f"<div style='width:140px;font-size:13px;font-weight:{font_weight};padding-right:10px;"
+            f"overflow:hidden;text-overflow:ellipsis;white-space:nowrap;'>{floor}</div>"
+            f"<div style='flex:1;height:22px;background:#EAECEF;border-radius:4px;overflow:hidden;display:flex;'>"
+            f"{seg_html}</div>"
+            f"<div style='width:95px;text-align:right;font-size:12px;font-weight:{font_weight};padding-left:8px;'>"
+            f"{total_area:.1f} m²</div>"
+            f"</div>"
+        )
+    st.markdown("".join(rows_html), unsafe_allow_html=True)
+
+
+def render_style_summary(
+    df_sub, section_title, is_dashed, scale_label, section_height, show_all_colors, editor_key, reserved_color=None, reserved_name="未交場"
+):
+    """顯示單一線條樣式（實線／虛線）的分色總匯表"""
     st.subheader(section_title)
 
     if df_sub.empty:
-        st.info("此類別暫無偵測到 5 種主要顏色的線條。")
+        st.info("此類別暫無偵測到任何線條。")
         return pd.DataFrame()
 
-    # 按顏色分組統計
-    summary = (
+    summary_all = (
         df_sub.groupby("顏色碼", as_index=False)
         .agg(
             基礎名稱=("基礎名稱", "first"),
             項目名稱=("項目名稱", "first"),
+            是否主色=("是否主色", "first"),
             線段數目=("圖面長度(mm)", "count"),
             實際總長_m=("實際長度(m)", "sum"),
             面積_m2=("面積(m²)", "sum"),
         )
     )
 
-    total_length_m = summary["實際總長_m"].sum()
-    total_area_m2 = summary["面積_m2"].sum()
-    summary["佔總面積(%)"] = (summary["面積_m2"] / total_area_m2 * 100.0) if total_area_m2 > 0 else 0.0
+    main_mask = summary_all["是否主色"]
+    main_total_len = summary_all.loc[main_mask, "實際總長_m"].sum()
+    main_total_area = summary_all.loc[main_mask, "面積_m2"].sum()
 
-    # 按指定頭位次序排序
-    summary["_排序權重"] = summary["基礎名稱"].map(lambda name: PRIORITY_ORDER.get(name, 99))
-    summary = (
-        summary.sort_values(by=["_排序權重", "面積_m2"], ascending=[True, False])
+    def calc_pct(row):
+        if row["是否主色"] and main_total_area > 0:
+            return (row["面積_m2"] / main_total_area) * 100.0
+        if reserved_color and row["顏色碼"] == reserved_color and main_total_len > 0:
+            return (row["實際總長_m"] / main_total_len) * 100.0
+        return None
+
+    summary_all["佔總數(%)"] = summary_all.apply(calc_pct, axis=1)
+
+    # 排序：5 種主色排頭位，預留項目排第 6，其餘按面積排
+    def get_sort_weight(row):
+        if row["基礎名稱"] in PRIORITY_ORDER:
+            return PRIORITY_ORDER[row["基礎名稱"]]
+        if reserved_color and row["顏色碼"] == reserved_color:
+            return 5.5
+        return 99
+
+    summary_all["_排序權重"] = summary_all.apply(get_sort_weight, axis=1)
+    summary_all = (
+        summary_all.sort_values(by=["_排序權重", "面積_m2"], ascending=[True, False])
         .drop(columns=["_排序權重", "基礎名稱"])
         .reset_index(drop=True)
     )
 
-    # 加入色塊圖片欄
-    summary.insert(0, "顏色", summary["顏色碼"].map(lambda c: make_color_swatch_uri(c, is_dashed=is_dashed)))
+    # 畫面預設顯示 5 種主色（若有指定預留顏色，亦會一併顯示）
+    if show_all_colors:
+        display_df = summary_all.copy()
+    else:
+        keep_mask = summary_all["是否主色"] | (summary_all["顏色碼"] == reserved_color if reserved_color else False)
+        display_df = summary_all[keep_mask].copy()
 
-    # 該類別的獨立總計卡片
-    m1, m2, m3 = st.columns(3)
+    hidden_count = len(summary_all) - len(display_df)
+
+    # 頂部指標
+    m1, m2, m3, m4 = st.columns(4)
     label_prefix = "Furring（虛線）" if is_dashed else "實線"
     m1.metric(f"{label_prefix}設定高度", f"{section_height:.2f} m")
-    m2.metric(f"{label_prefix}工程總長度", f"{total_length_m:.2f} m")
-    m3.metric(f"{label_prefix}工程總面積", f"{total_area_m2:.2f} m²")
+    m2.metric(f"{label_prefix}5色總長度", f"{main_total_len:.2f} m")
+    m3.metric(f"{label_prefix}5色總面積", f"{main_total_area:.2f} m²")
 
-    # 顏色圖例快速總覽
-    swatch_items = []
-    for _, row in summary.iterrows():
-        border_style = f"2px dashed {row['顏色碼']}" if is_dashed else "1px solid #888"
-        bg_style = "#F8F9FA" if is_dashed else row["顏色碼"]
-        swatch_items.append(
-            f"<span style='display:inline-flex;align-items:center;margin-right:18px;margin-bottom:10px;'>"
-            f"<span style='width:20px;height:14px;background:{bg_style};display:inline-block;"
-            f"border:{border_style};border-radius:3px;margin-right:6px;'></span>"
-            f"<b>{row['項目名稱']}</b>：{row['面積_m2']:.2f} m²（{row['佔總面積(%)']:.1f}%）</span>"
+    if reserved_color:
+        res_len = summary_all.loc[summary_all["顏色碼"] == reserved_color, "實際總長_m"].sum()
+        res_pct = (res_len / main_total_len * 100.0) if main_total_len > 0 else 0.0
+        m4.metric(f"{reserved_name}佔總長", f"{res_pct:.1f}% ({res_len:.1f} m)")
+    else:
+        m4.metric(f"{reserved_name}佔總長", "未指定顏色")
+
+    if hidden_count > 0:
+        st.caption(f"💡 已隱藏 {hidden_count} 種非主要顏色（如要查看，請在上方勾選「顯示所有顏色」）。")
+
+    if display_df.empty:
+        st.info("暫無 5 種主要顏色的線條。")
+    else:
+        display_df.insert(0, "顏色", display_df["顏色碼"].map(lambda c: make_color_swatch_uri(c, is_dashed=is_dashed)))
+        display_cols = ["顏色", "項目名稱", "線段數目", "實際總長_m", "面積_m2", "佔總數(%)", "顏色碼"]
+        st.data_editor(
+            display_df[display_cols],
+            use_container_width=True,
+            hide_index=True,
+            key=editor_key,
+            column_config={
+                "顏色": st.column_config.ImageColumn("顏色", width="small"),
+                "項目名稱": st.column_config.TextColumn("項目名稱（可編輯）"),
+                "線段數目": st.column_config.NumberColumn("線段數目", disabled=True),
+                "實際總長_m": st.column_config.NumberColumn("實際總長 (m)", format="%.2f", disabled=True),
+                "面積_m2": st.column_config.NumberColumn("面積 (m²)", format="%.2f", disabled=True),
+                "佔總數(%)": st.column_config.NumberColumn("佔5色總數 (%)", format="%.1f%%", disabled=True),
+                "顏色碼": st.column_config.TextColumn("顏色碼", disabled=True),
+            },
         )
-    st.markdown(" ".join(swatch_items), unsafe_allow_html=True)
 
-    # 可編輯表格
-    display_cols = ["顏色", "項目名稱", "線段數目", "實際總長_m", "面積_m2", "佔總面積(%)", "顏色碼"]
-    edited_df = st.data_editor(
-        summary[display_cols],
-        use_container_width=True,
-        hide_index=True,
-        key=editor_key,
-        column_config={
-            "顏色": st.column_config.ImageColumn("顏色", width="small"),
-            "項目名稱": st.column_config.TextColumn("項目名稱（可編輯）"),
-            "線段數目": st.column_config.NumberColumn("線段數目", disabled=True),
-            "實際總長_m": st.column_config.NumberColumn("實際總長 (m)", format="%.2f", disabled=True),
-            "面積_m2": st.column_config.NumberColumn("面積 (m²)", format="%.2f", disabled=True),
-            "佔總面積(%)": st.column_config.NumberColumn("佔總面積 (%)", format="%.1f%%", disabled=True),
-            "顏色碼": st.column_config.TextColumn("顏色碼", disabled=True),
-        },
-    )
-
-    # 準備匯出 Excel 用的表格
-    export_df = edited_df.drop(columns=["顏色"]).copy()
+    export_df = summary_all.drop(columns=["是否主色"]).copy()
     export_df.insert(1, "計算比例", scale_label)
     export_df.insert(2, "高度(m)", section_height)
     export_df = export_df.rename(
@@ -225,126 +429,102 @@ def render_style_section(df_sub, section_title, is_dashed, scale_label, section_
 
 
 # ================= 主介面 =================
-st.title("📏 PDF 分色自動度數及面積統計（實線／虛線獨立計算）")
-st.caption("只計算及顯示 5 種主要顏色的直線（Line）及折線（PolyLine），實線與虛線（Furring）各自獨立設定高度並計算面積。")
+st.title("📏 PDF 分色自動度數及各層進度比較")
+st.caption("支援一次上載最多 10 個 PDF 檔案，計算所有顏色並預設只顯示 5 種主色，另預留獨立進度項目（如未交場）佔整層長度百分比。")
 
-uploaded_file = st.file_uploader("上載 PDF 檔案", type=["pdf"])
+uploaded_files = st.file_uploader(
+    f"上載 PDF 檔案（每次最多 {MAX_FILES} 個）",
+    type=["pdf"],
+    accept_multiple_files=True,
+)
 
-if uploaded_file is not None:
-    pdf_bytes = uploaded_file.getvalue()
-    doc_info = fitz.open(stream=pdf_bytes, filetype="pdf")
-    total_pages = len(doc_info)
-    doc_info.close()
+if uploaded_files:
+    if len(uploaded_files) > MAX_FILES:
+        st.warning(f"每次最多支援 {MAX_FILES} 個檔案，已自動取用前 {MAX_FILES} 個檔案進行計算。")
+        uploaded_files = uploaded_files[:MAX_FILES]
 
-    with st.sidebar:
-        st.header("📄 頁數篩選")
-        all_pages = list(range(1, total_pages + 1))
-        selected_pages = st.multiselect(
-            "選擇要計算的頁數",
-            options=all_pages,
-            default=all_pages,
-        )
+    # 先解析所有上載檔案，方便在下拉選單列出圖內所有非主色
+    all_records = []
+    file_bytes_map = {}
+    floor_order = []
 
-    if not selected_pages:
-        st.warning("請在左側選擇最少一頁進行計算。")
-        st.stop()
+    for f in uploaded_files:
+        floor_name = f.name.rsplit(".", 1)[0]
+        if floor_name in file_bytes_map:
+            floor_name = f"{floor_name}_{len(floor_order) + 1}"
+        f_bytes = f.getvalue()
+        file_bytes_map[floor_name] = f_bytes
+        floor_order.append(floor_name)
+        all_records.extend(parse_single_pdf(f_bytes, floor_name))
 
-    df_raw = parse_pdf_lines(pdf_bytes, selected_pages)
-
-    if df_raw.empty:
+    if not all_records:
         st.warning(
-            "在所選頁面中找不到任何 Line 或 PolyLine 註解。\n\n"
+            "在所有上載的 PDF 中都找不到任何 Line 或 PolyLine 註解。\n\n"
             "請確認在 PDF Expert 儲存時沒有選擇「合併副本 (Flatten)」。"
         )
         st.stop()
 
-    # ================= 比例尺與獨立高度設定區 =================
-    st.subheader("📐 比例尺與高度設定")
-    scale_mode = st.radio(
-        "選擇比例設定方式",
-        ["手動輸入比例", "指定參考線顏色自動校準"],
-        horizontal=True,
-    )
+    df_calc = pd.DataFrame(all_records)
+    detected_extra_colors = sorted([c for c in df_calc["顏色碼"].unique() if c not in MAIN_COLOR_MAP])
 
-    unique_colors = sorted(df_raw["顏色碼"].unique().tolist())
-    ref_color = None
-    scale_ratio = 100.0
+    # ================= 比例尺、高度與預留項目設定 =================
+    st.subheader("📐 全盤參數設定")
+    c1, c2, c3, c4 = st.columns([2, 2, 2, 2])
+    with c1:
+        scale_ratio = st.number_input(
+            "圖則比例（1 : X）",
+            min_value=0.1,
+            value=100.0,
+            step=5.0,
+            format="%.2f",
+        )
+    with c2:
+        solid_height = st.number_input(
+            "實線牆身高度（米 m）",
+            min_value=0.01,
+            value=3.00,
+            step=0.10,
+            format="%.2f",
+        )
+    with c3:
+        furring_height = st.number_input(
+            "虛線 Furring 高度（米 m）",
+            min_value=0.01,
+            value=3.00,
+            step=0.10,
+            format="%.2f",
+        )
+    with c4:
+        st.write("")
+        st.write("")
+        show_all_colors = st.checkbox("顯示所有顏色（含其它顏色）", value=False)
 
-    if scale_mode == "手動輸入比例":
-        c1, c2, c3 = st.columns(3)
-        with c1:
-            scale_ratio = st.number_input(
-                "輸入圖則比例（1 : X）",
-                min_value=0.1,
-                value=100.0,
-                step=5.0,
-                format="%.2f",
-                help="例如 1:100 輸入 100；1:50 輸入 50",
-            )
-        with c2:
-            solid_height = st.number_input(
-                "實線牆身高度（米 m）",
-                min_value=0.01,
-                value=3.00,
-                step=0.10,
-                format="%.2f",
-            )
-        with c3:
-            furring_height = st.number_input(
-                "虛線 Furring 高度（米 m）",
-                min_value=0.01,
-                value=3.00,
-                step=0.10,
-                format="%.2f",
-            )
-    else:
-        c1, c2, c3, c4 = st.columns(4)
-        with c1:
-            ref_color = st.selectbox(
-                "選擇參考線顏色",
-                options=unique_colors,
-                format_func=lambda c: f"{c} ({MAIN_COLOR_MAP.get(c, '其它顏色')})",
-            )
-        with c2:
-            ref_real_m = st.number_input("參考線實際長度 (m)", min_value=0.01, value=6.0, step=0.5)
-        with c3:
-            solid_height = st.number_input(
-                "實線牆身高度 (m)",
-                min_value=0.01,
-                value=3.00,
-                step=0.10,
-                format="%.2f",
-            )
-        with c4:
-            furring_height = st.number_input(
-                "虛線 Furring 高度 (m)",
-                min_value=0.01,
-                value=3.00,
-                step=0.10,
-                format="%.2f",
-            )
-
-        ref_df = df_raw[df_raw["顏色碼"] == ref_color]
-        ref_mm = ref_df["圖面長度(mm)"].sum()
-        if len(ref_df) > 1:
-            st.warning(f"留意：偵測到 {len(ref_df)} 條 {ref_color} 線，將以其總長度作校準。")
-
-        scale_ratio = (ref_real_m * 1000.0) / ref_mm if ref_mm > 0 else 100.0
+    # 預留項目設定（例如：未交場）
+    r1, r2 = st.columns([2, 3])
+    with r1:
+        reserved_name = st.text_input("📌 預留報表項目名稱", value="未交場").strip() or "未交場"
+    with r2:
+        color_options = ["暫未指定"] + detected_extra_colors
+        selected_res_color = st.selectbox(
+            f"選擇代表「{reserved_name}」的顏色（計算：該顏色長度 ÷ 整層5色總長度）",
+            options=color_options,
+            format_func=lambda c: c if c == "暫未指定" else f"{c} ({EXTRA_COLOR_MAP.get(c, '自訂顏色')})",
+        )
+    reserved_color = None if selected_res_color == "暫未指定" else selected_res_color
 
     scale_label = f"1 : {scale_ratio:.2f}".rstrip("0").rstrip(".")
-    st.info(
-        f"當前比例：**{scale_label}**（圖面 1 mm ＝ 實際 {(scale_ratio / 1000.0):.4f} m）"
-        f" ｜ 實線高度：**{solid_height:.2f} m** ｜ Furring 高度：**{furring_height:.2f} m**"
-    )
 
-    # ================= 只保留 5 種主要顏色並分別計面積 =================
-    df_calc = df_raw[df_raw["顏色碼"].isin(MAIN_COLOR_MAP.keys())].copy()
+    # 寫入名稱與計算欄位
+    df_calc["是否主色"] = df_calc["顏色碼"].isin(MAIN_COLOR_MAP.keys())
 
-    if df_calc.empty:
-        st.warning("所選頁面中找不到任何 5 種主要顏色的線條。")
-        st.stop()
+    def resolve_base_name(hex_c):
+        if hex_c in MAIN_COLOR_MAP:
+            return MAIN_COLOR_MAP[hex_c]
+        if reserved_color and hex_c == reserved_color:
+            return reserved_name
+        return EXTRA_COLOR_MAP.get(hex_c, "未定義")
 
-    df_calc["基礎名稱"] = df_calc["顏色碼"].map(MAIN_COLOR_MAP)
+    df_calc["基礎名稱"] = df_calc["顏色碼"].map(resolve_base_name)
     df_calc["項目名稱"] = df_calc.apply(
         lambda r: f"furring {r['基礎名稱']}" if r["線條樣式"] == "虛線" else r["基礎名稱"],
         axis=1,
@@ -354,91 +534,127 @@ if uploaded_file is not None:
     df_calc["實際長度(m)"] = (df_calc["圖面長度(mm)"] * scale_ratio) / 1000.0
     df_calc["面積(m²)"] = df_calc["實際長度(m)"] * df_calc["高度(m)"]
 
-    # 拆分為「實線」與「虛線」兩份資料
     df_solid = df_calc[df_calc["線條樣式"] == "實線"].copy()
     df_dashed = df_calc[df_calc["線條樣式"] == "虛線"].copy()
 
-    st.divider()
-
-    # 1. 實線獨立區塊
-    export_solid = render_style_section(
-        df_sub=df_solid,
-        section_title=f"➖ 實線分色統計（比例 {scale_label} ｜ 高度 {solid_height:.2f} m）",
-        is_dashed=False,
-        scale_label=scale_label,
-        section_height=solid_height,
-        editor_key="solid_editor",
+    # 預先計算各層進度比較表
+    solid_comp_disp, solid_comp_exp, solid_bars = build_floor_comparison(
+        df_solid, floor_order, is_dashed=False, reserved_color=reserved_color, reserved_name=reserved_name
+    )
+    dashed_comp_disp, dashed_comp_exp, dashed_bars = build_floor_comparison(
+        df_dashed, floor_order, is_dashed=True, reserved_color=reserved_color, reserved_name=reserved_name
     )
 
     st.divider()
 
-    # 2. 虛線 (Furring) 獨立區塊
-    export_dashed = render_style_section(
-        df_sub=df_dashed,
-        section_title=f"┄ 虛線 Furring 分色統計（比例 {scale_label} ｜ 高度 {furring_height:.2f} m）",
-        is_dashed=True,
-        scale_label=scale_label,
-        section_height=furring_height,
-        editor_key="dashed_editor",
+    # ================= 3 個主要分頁 =================
+    tab_compare, tab_total, tab_single = st.tabs(
+        ["📊 各層進度比較（5色 + 預留項）", "📈 全盤分色總匯", "📄 單層明細及預覽"]
     )
+
+    with tab_compare:
+        st.subheader(f"➖ 實線：各層進度比較（比例 {scale_label} ｜ 高度 {solid_height:.2f} m）")
+        if solid_comp_disp.empty:
+            st.info("各層暫無實線的 5 種主要顏色資料。")
+        else:
+            render_progress_bars(solid_bars, is_dashed=False)
+            st.dataframe(solid_comp_disp, use_container_width=True, hide_index=True)
+
+        st.divider()
+
+        st.subheader(f"┄ 虛線 Furring：各層進度比較（比例 {scale_label} ｜ 高度 {furring_height:.2f} m）")
+        if dashed_comp_disp.empty:
+            st.info("各層暫無虛線（Furring）的 5 種主要顏色資料。")
+        else:
+            render_progress_bars(dashed_bars, is_dashed=True)
+            st.dataframe(dashed_comp_disp, use_container_width=True, hide_index=True)
+
+    with tab_total:
+        export_solid = render_style_summary(
+            df_sub=df_solid,
+            section_title=f"➖ 全盤實線分色統計（共 {len(uploaded_files)} 個檔案）",
+            is_dashed=False,
+            scale_label=scale_label,
+            section_height=solid_height,
+            show_all_colors=show_all_colors,
+            editor_key="total_solid_editor",
+            reserved_color=reserved_color,
+            reserved_name=reserved_name,
+        )
+        st.divider()
+        export_dashed = render_style_summary(
+            df_sub=df_dashed,
+            section_title=f"┄ 全盤虛線 Furring 分色統計（共 {len(uploaded_files)} 個檔案）",
+            is_dashed=True,
+            scale_label=scale_label,
+            section_height=furring_height,
+            show_all_colors=show_all_colors,
+            editor_key="total_dashed_editor",
+            reserved_color=reserved_color,
+            reserved_name=reserved_name,
+        )
+
+    with tab_single:
+        selected_floor = st.selectbox("選擇要檢視的樓層（檔案）", options=floor_order)
+        df_floor = df_calc[df_calc["樓層"] == selected_floor]
+        df_floor_solid = df_floor[df_floor["線條樣式"] == "實線"]
+        df_floor_dashed = df_floor[df_floor["線條樣式"] == "虛線"]
+
+        render_style_summary(
+            df_sub=df_floor_solid,
+            section_title=f"➖ {selected_floor} － 實線統計",
+            is_dashed=False,
+            scale_label=scale_label,
+            section_height=solid_height,
+            show_all_colors=show_all_colors,
+            editor_key=f"single_solid_{selected_floor}",
+            reserved_color=reserved_color,
+            reserved_name=reserved_name,
+        )
+        st.divider()
+        render_style_summary(
+            df_sub=df_floor_dashed,
+            section_title=f"┄ {selected_floor} － 虛線 Furring 統計",
+            is_dashed=True,
+            scale_label=scale_label,
+            section_height=furring_height,
+            show_all_colors=show_all_colors,
+            editor_key=f"single_dashed_{selected_floor}",
+            reserved_color=reserved_color,
+            reserved_name=reserved_name,
+        )
+
+        with st.expander(f"🖼️ 預覽 {selected_floor} 圖則"):
+            f_bytes = file_bytes_map[selected_floor]
+            doc_tmp = fitz.open(stream=f_bytes, filetype="pdf")
+            num_pages = len(doc_tmp)
+            doc_tmp.close()
+            p_num = st.selectbox("選擇頁數", options=list(range(1, num_pages + 1)), key="preview_page_sel")
+            st.image(render_page_image(f_bytes, p_num), caption=f"{selected_floor} - 第 {p_num} 頁", use_container_width=True)
 
     st.divider()
 
-    # 匯出 Excel（只包含 5 種主要顏色）
+    # ================= 匯出完整 Excel 報表 =================
     export_detail = df_calc[
-        ["頁數", "類型", "線條樣式", "顏色碼", "項目名稱", "計算比例", "高度(m)", "實際長度(m)", "面積(m²)"]
+        ["樓層", "頁數", "類型", "線條樣式", "顏色碼", "項目名稱", "計算比例", "高度(m)", "實際長度(m)", "面積(m²)"]
     ]
 
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        if not solid_comp_exp.empty:
+            solid_comp_exp.to_excel(writer, index=False, sheet_name="各層進度比較_實線")
+        if not dashed_comp_exp.empty:
+            dashed_comp_exp.to_excel(writer, index=False, sheet_name="各層進度比較_Furring")
         if not export_solid.empty:
-            export_solid.to_excel(writer, index=False, sheet_name="實線總匯")
+            export_solid.to_excel(writer, index=False, sheet_name="全盤實線總匯_全色")
         if not export_dashed.empty:
-            export_dashed.to_excel(writer, index=False, sheet_name="虛線_Furring總匯")
+            export_dashed.to_excel(writer, index=False, sheet_name="全盤Furring總匯_全色")
         export_detail.to_excel(writer, index=False, sheet_name="逐條明細")
 
     st.download_button(
-        label="📥 下載 Excel 報表 (.xlsx)",
+        label="📥 下載各層進度比較及全盤統計 Excel (.xlsx)",
         data=output.getvalue(),
-        file_name=f"{uploaded_file.name.rsplit('.', 1)[0]}_實虛線面積統計.xlsx",
+        file_name="各層進度比較_度數統計.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
     )
-
-    # 分頁明細與圖則預覽
-    with st.expander("🔍 查看各頁明細與圖則預覽"):
-        tab1, tab2 = st.tabs(["分頁統計", "圖則預覽"])
-        with tab1:
-            page_summary = (
-                df_calc.groupby(["頁數", "線條樣式", "顏色碼", "基礎名稱", "項目名稱", "高度(m)"], as_index=False)
-                .agg(
-                    線段數目=("圖面長度(mm)", "count"),
-                    實際總長_m=("實際長度(m)", "sum"),
-                    面積_m2=("面積(m²)", "sum"),
-                )
-            )
-            page_summary["_樣式權重"] = page_summary["線條樣式"].map(lambda s: 0 if s == "實線" else 1)
-            page_summary["_排序權重"] = page_summary["基礎名稱"].map(lambda name: PRIORITY_ORDER.get(name, 99))
-            page_summary = (
-                page_summary.sort_values(
-                    by=["頁數", "_樣式權重", "_排序權重", "面積_m2"],
-                    ascending=[True, True, True, False],
-                )
-                .drop(columns=["_樣式權重", "_排序權重", "基礎名稱"])
-                .reset_index(drop=True)
-            )
-            st.dataframe(
-                page_summary,
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "高度(m)": st.column_config.NumberColumn("高度 (m)", format="%.2f"),
-                    "實際總長_m": st.column_config.NumberColumn("實際總長 (m)", format="%.2f"),
-                    "面積_m2": st.column_config.NumberColumn("面積 (m²)", format="%.2f"),
-                },
-            )
-
-        with tab2:
-            preview_page = st.selectbox("選擇預覽頁數", options=selected_pages)
-            img_bytes = render_page_image(pdf_bytes, preview_page)
-            st.image(img_bytes, caption=f"第 {preview_page} 頁預覽", use_container_width=True)
