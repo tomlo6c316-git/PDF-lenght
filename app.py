@@ -165,10 +165,10 @@ def render_page_image(pdf_bytes, page_num, dpi=150):
 
 
 def build_floor_comparison(
-    df_style, floor_order, height_map, is_dashed=False, reserved_color=None, reserved_name="未交場"
+    df_style, floor_order, height_map, is_dashed=False, reserved_color=None, reserved_name="未交場", wool_pack_m2=2.88
 ):
     """
-    根據主要顏色建立「各層進度比較表」（實線 5 色、虛線 4 色，套用自訂累計長度及百分比公式）
+    根據主要顏色建立「各層進度比較表」（實線 5 色、虛線 4 色，並自動計算需棉包數）
     """
     df_main = df_style[df_style["是否主色"]].copy()
     if df_main.empty:
@@ -218,7 +218,7 @@ def build_floor_comparison(
     bar_data = []
 
     def calc_row_metrics(l_double, l_wool, l_single, l_frame, l_unfin, total_len, res_len):
-        """套用最新累計長度與百分比公式（分母統一為該層總長度）"""
+        """套用累計長度與百分比公式（分母統一為該層總長度）"""
         double_len = l_double
         wool_len = l_wool + l_double
         single_len = l_single + l_double
@@ -252,6 +252,15 @@ def build_floor_comparison(
 
         m = calc_row_metrics(l_double, l_wool, l_single, l_frame, l_unfin, total_len, res_len)
 
+        # 計算該層需棉面積及包數
+        if is_dashed:
+            # 虛線：(虛線起架 + 虛線未完成) * 虛線高度 / 每包面積
+            wool_need_area = (l_frame + l_unfin) * h_val
+        else:
+            # 實線：(完成單邊板 + 未完成) * 該層實線高度 / 每包面積
+            wool_need_area = (l_single + l_unfin) * h_val
+        wool_packs = (wool_need_area / wool_pack_m2) if wool_pack_m2 > 0 else 0.0
+
         d_row = {
             "樓層": floor,
             "高度 (m)": f"{h_val:.2f}",
@@ -273,7 +282,6 @@ def build_floor_comparison(
             e_row[f"{col_name}_長度(m)"] = round(s_len, 2)
             e_row[f"{col_name}_佔比(%)"] = round(s_pct, 1)
 
-            # 堆疊進度條維持以原始面積佔比繪製（合計 100%）
             raw_area = float(pivot_area.loc[floor, stage])
             raw_pct = (raw_area / total_area * 100.0) if total_area > 0 else 0.0
             segments.append((stage, STAGE_TO_COLOR[stage], raw_pct, raw_area))
@@ -281,6 +289,13 @@ def build_floor_comparison(
         d_row[f"{res_col_label} (%)"] = f"{res_len:.1f} m ({m['res_pct']:.1f}%)" if reserved_color else "0.0% (未指定色)"
         e_row[f"{res_col_label}_長度(m)"] = round(res_len, 2)
         e_row[f"{res_col_label}_佔總長(%)"] = round(m["res_pct"], 1)
+
+        # 加入需棉數量欄位
+        d_row["需棉面積 (m²)"] = round(wool_need_area, 2)
+        d_row["需棉數量 (包)"] = f"{wool_packs:.1f} 包 (訂 {math.ceil(wool_packs)} 包)"
+        e_row["需棉面積(m²)"] = round(wool_need_area, 2)
+        e_row["需棉包數(實計)"] = round(wool_packs, 2)
+        e_row["建議訂貨(包)"] = math.ceil(wool_packs)
 
         display_rows.append(d_row)
         export_rows.append(e_row)
@@ -298,6 +313,16 @@ def build_floor_comparison(
     g_unfin = float(pivot_len["未完成"].sum())
 
     gm = calc_row_metrics(g_double, g_wool, g_single, g_frame, g_unfin, grand_len, grand_res_len)
+
+    # 全盤總需棉面積（直接加總各層面積，確保每層不同高度時依然精準）
+    if is_dashed:
+        grand_wool_area = float(pivot_area["完成起架"].sum() + pivot_area["未完成"].sum())
+    else:
+        grand_wool_area = float(
+            (pivot_area["完成單邊板"].sum() if "完成單邊板" in pivot_area.columns else 0.0)
+            + pivot_area["未完成"].sum()
+        )
+    grand_wool_packs = (grand_wool_area / wool_pack_m2) if wool_pack_m2 > 0 else 0.0
 
     d_total = {
         "樓層": "【全盤總計】",
@@ -326,6 +351,12 @@ def build_floor_comparison(
     d_total[f"{res_col_label} (%)"] = f"{grand_res_len:.1f} m ({gm['res_pct']:.1f}%)" if reserved_color else "0.0% (未指定色)"
     e_total[f"{res_col_label}_長度(m)"] = round(grand_res_len, 2)
     e_total[f"{res_col_label}_佔總長(%)"] = round(gm["res_pct"], 1)
+
+    d_total["需棉面積 (m²)"] = round(grand_wool_area, 2)
+    d_total["需棉數量 (包)"] = f"{grand_wool_packs:.1f} 包 (訂 {math.ceil(grand_wool_packs)} 包)"
+    e_total["需棉面積(m²)"] = round(grand_wool_area, 2)
+    e_total["需棉包數(實計)"] = round(grand_wool_packs, 2)
+    e_total["建議訂貨(包)"] = math.ceil(grand_wool_packs)
 
     display_rows.append(d_total)
     export_rows.append(e_total)
@@ -565,6 +596,30 @@ if uploaded_files:
             format_func=lambda c: c if c == "暫未指定" else f"{c} ({EXTRA_COLOR_MAP.get(c, '自訂顏色')})",
         )
     reserved_color = None if selected_res_color == "暫未指定" else selected_res_color
+    # 棉規格設定（實線 / 虛線）
+    w1, w2, w3 = st.columns([2, 2, 2])
+    with w1:
+        solid_wool_type = st.selectbox(
+            "🧶 實線棉規格",
+            ["600x75棉 (2.88 m²/包)", "400x75棉 (1.92 m²/包)", "自訂"],
+        )
+    with w2:
+        if solid_wool_type == "600x75棉 (2.88 m²/包)":
+            solid_wool_m2 = 2.88
+            st.number_input("實線每包面積 (m²)", value=2.88, disabled=True, format="%.2f")
+        elif solid_wool_type == "400x75棉 (1.92 m²/包)":
+            solid_wool_m2 = 1.92
+            st.number_input("實線每包面積 (m²)", value=1.92, disabled=True, format="%.2f")
+        else:
+            solid_wool_m2 = st.number_input("實線每包面積 (m²)", min_value=0.01, value=2.88, step=0.01, format="%.2f")
+    with w3:
+        furring_wool_m2 = st.number_input(
+            "🧶 虛線 600x50棉 每包面積 (m²)",
+            min_value=0.01,
+            value=4.32,
+            step=0.01,
+            format="%.2f",
+        )
 
     # ================= 各層實線高度設定表（方案 1 + 2） =================
     with st.expander("🏢 各層實線高度設定（自動讀取檔名，可直接點擊修改）", expanded=True):
@@ -630,10 +685,10 @@ if uploaded_files:
 
     # 預先計算各層進度比較表
     solid_comp_disp, solid_comp_exp, solid_bars = build_floor_comparison(
-        df_solid, floor_order, solid_height_map, is_dashed=False, reserved_color=reserved_color, reserved_name=reserved_name
+        df_solid, floor_order, solid_height_map, is_dashed=False, reserved_color=reserved_color, reserved_name=reserved_name,wool_pack_m2=solid_wool_m2
     )
     dashed_comp_disp, dashed_comp_exp, dashed_bars = build_floor_comparison(
-        df_dashed, floor_order, furring_height_map, is_dashed=True, reserved_color=reserved_color, reserved_name=reserved_name
+        df_dashed, floor_order, furring_height_map, is_dashed=True, reserved_color=reserved_color, reserved_name=reserved_name,wool_pack_m2   =furring_wool_m2
     )
 
     st.divider()
