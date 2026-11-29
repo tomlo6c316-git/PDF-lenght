@@ -21,6 +21,7 @@ MAIN_COLOR_MAP = {
     "#00FFFF": "未完成",
 }
 MAIN_STAGE_LIST = ["完成雙邊板", "完成塞棉", "完成單邊板", "完成起架", "未完成"]
+DASHED_STAGE_LIST = ["完成雙邊板", "完成塞棉", "完成起架", "未完成"]
 STAGE_TO_COLOR = {v: k for k, v in MAIN_COLOR_MAP.items()}
 
 # 其它已知顏色備註
